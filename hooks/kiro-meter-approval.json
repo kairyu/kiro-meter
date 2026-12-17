@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "kiro-meter-PermissionRequest",
+      "trigger": "PermissionRequest",
+      "action": {
+        "type": "command",
+        "command": "f=\"$HOME/Library/Application Support/me.kairyu.kiro-meter/kiro-meter-hook.sh\"; [ -x \"$f\" ] && \"$f\" || cat >/dev/null"
+      },
+      "timeout": 5,
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "name": "kiro-meter",
+  "displayName": "Kiro Meter",
+  "description": "Unofficial. Every Kiro window looks the same; find which ghost is which. Publishes each window's project, branch and Kiro status for the Kiro Meter menu-bar app.",
+  "version": "1.0.0",
+  "publisher": "kairyu",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#5B2FD6",
+    "theme": "dark"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/kairyu/kiro-meter",
+  "bugs": {
+    "url": "https://github.com/kairyu/kiro-meter/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kairyu/kiro-meter"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Kiro Meter",
+      "properties": {
+        "kiro-meter.pollIntervalMs": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 500,
+          "description": "How often to re-read Kiro's session and workflow state."
+        },
+        "kiro-meter.color": {
+          "type": "string",
+          "default": "",
+          "description": "Label color for this window (e.g. #7c5cff). Empty: use the title bar color, or a color derived from the workspace name."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "tsc -p tsconfig.test.json && node --test \"out/test/**/*.test.js\"",
+    "package": "npm run build && vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.0.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0"
+  },
+  "keywords": [
+    "kiro",
+    "window",
+    "overlay",
+    "status",
+    "meter"
+  ]
+}

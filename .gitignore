@@ -1,0 +1,16 @@
+.DS_Store
+
+# extension
+node_modules/
+out/
+dist/
+*.vsix
+
+# helper (Swift / Xcode)
+.build/
+.swiftpm/
+helper/.sparkle/
+helper/build/
+DerivedData/
+*.xcuserstate
+xcuserdata/

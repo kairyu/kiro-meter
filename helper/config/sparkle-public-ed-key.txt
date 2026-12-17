@@ -1,0 +1,5 @@
+# Sparkle EdDSA public key for Kiro Meter's in-app updates (base64, one line below).
+# The private key is in the owner's login keychain (Sparkle generate_keys, account
+# me.kairyu.kiro-meter) and in the GitHub secret SPARKLE_ED_PRIVATE_KEY (environment
+# homebrew-tap). See docs/RELEASING.md.
++CjybKeSlISAII+Gjx3zT+3SAQg6T4bnZoxHfgRCJgI=

@@ -1,0 +1,68 @@
+name: CI
+
+# Builds and tests both halves on every pull request and push to main. Needs no
+# secrets, so it also runs on forks. The app is ad-hoc signed here: it is for checking
+# the build, not for installing (Release builds the installable copy).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  extension:
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  helper:
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: helper
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      # For the VSIX that bundle.sh puts inside the app.
+      - run: npm ci
+        working-directory: extension
+      - name: Unit tests
+        run: swift test
+      - name: Bundle (ad-hoc signed)
+        env:
+          KIRO_METER_SIGN: adhoc
+        run: sh scripts/bundle.sh release
+      - name: Check the bundle
+        run: |
+          set -eu
+          APP="build/Kiro Meter.app"
+          codesign --verify --strict "$APP"
+          test -d "$APP/Contents/Frameworks/Sparkle.framework"
+          test -f "$APP/Contents/Resources/kiro-meter.vsix"
+          test -f "$APP/Contents/Resources/AppIcon.icns"
+          plutil -extract SUFeedURL raw -o - "$APP/Contents/Info.plist"
+      - name: Cask renders as valid Ruby
+        run: sh scripts/make-cask.sh 0.0.0 0000000000000000000000000000000000000000000000000000000000000000 | ruby -c
