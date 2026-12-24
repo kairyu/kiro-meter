@@ -36,13 +36,15 @@ The app updates itself (it asks first). When an update carries a newer Kiro exte
 
 ## Use
 
-Hold **⌃⌥** (Control + Option) for half a second. The menu-bar icon's menu changes the key combo (⌃⌥, ⌃⌘, ⌥⌘, ⌃⌥⌘) and the hold time.
+Hold **⌃⌥** (Control + Option) for half a second. The menu-bar icon's menu changes the key combo (⌃⌥, ⌃⌘, ⌥⌘, ⌃⌥⌘, or None) and the hold time.
 
-Windows on top of each other? While holding, also press **⌘** (before, with or after ⌃⌥) to spread Kiro's windows out with App Exposé; the tiles fade out while the windows move and come back once they are in place. Let go of ⌘ to put them back, or click a window to switch to it.
+Windows on top of each other? While holding, also press **⌘** (before, with or after ⌃⌥) to spread Kiro's windows out with App Exposé; the tiles fade out while the windows move and come back once they are in place. Let go of ⌘ to put them back, or click a window to switch to it. With a combo that already has ⌘, the extra key is ⇧. The menu's "App Exposé Key" picks another key or turns it off.
 
-While the tiles are up, clicking a window brings it to the front and puts its tile away; the other tiles stay until you let go of the keys. In App Exposé the click also ends Exposé, and the other tiles come back once the windows are back in place. Clicks on a window don't open its context menu while the keys are held, even though Control is down. With a combo that already has ⌘, the extra key is ⇧. The menu's "App Exposé Key" picks another key or turns it off.
+Opened App Exposé another way (trackpad, ⌃↓, the Dock)? The tiles show up by themselves and go away when it ends. The keys still work from there: holding ⌃⌥⌘ doesn't close it, and letting go of ⌘ does, as usual; letting go of ⌃⌥ puts the tiles away until App Exposé opens again. "Show Overlays in App Exposé Automatically" in the menu turns this off (it also stops Kiro Meter checking the window list 4 times a second), and Key Combo → None leaves App Exposé as the only way to see the tiles.
 
-macOS 27's App Exposé stopped showing minimized windows (a regression [many users report](https://www.reddit.com/r/MacOS/comments/1x6mq18/what_happened_to_minimized_windows_in_app_expos%C3%A9/)). Until Apple fixes it, Kiro Meter fills the gap: in its App Exposé, minimized Kiro windows line up as small tiles near the bottom of the screen each was minimized from, with the same name, branch and status, and a click brings one back. "Show Minimized Windows" in the menu turns it off.
+While the tiles are up, clicking a window brings it to the front and puts its tile away; the other tiles stay until you let go of the keys. In App Exposé the click also ends Exposé, and the other tiles come back once the windows are back in place. Either way, the clicked window flashes a rim in its project color once it is in place, so you can spot it among many. Clicks on a window don't open its context menu while the keys are held, even though Control is down.
+
+macOS 27's App Exposé stopped showing minimized windows (a regression [many users report](https://www.reddit.com/r/MacOS/comments/1x6mq18/what_happened_to_minimized_windows_in_app_expos%C3%A9/)). Until Apple fixes it, Kiro Meter fills the gap: in App Exposé, minimized Kiro windows line up as small tiles near the bottom of the screen each was minimized from, with the same name, branch and status, and a click brings one back (with the same rim). "Show Minimized Windows" in the menu turns it off.
 
 | Status | Meaning |
 |---|---|

@@ -32,13 +32,23 @@ enum Settings {
         set { UserDefaults.standard.set(newValue?.rawValue ?? 0, forKey: "exposeKey") }
     }
 
+    /// The key combo that shows the overlays; empty ("None") turns holding keys off, so
+    /// the overlays only show in App Exposé (`autoExpose`) and from the menu.
     static var combo: Modifiers {
         get {
             let raw = UserDefaults.standard.integer(forKey: "modifiers")
+            if raw == noCombo { return [] }
             let m = Modifiers(rawValue: raw)
             return m.isEmpty ? [.control, .option] : m
         }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: "modifiers") }
+        set { UserDefaults.standard.set(newValue.isEmpty ? noCombo : newValue.rawValue, forKey: "modifiers") }
+    }
+    private static let noCombo = -1
+    /// Show the overlays by themselves while Kiro is in App Exposé, however it was opened.
+    /// Default on. Off also stops the watching (a window-list read 4 times a second).
+    static var autoExpose: Bool {
+        get { UserDefaults.standard.object(forKey: "autoExpose") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "autoExpose") }
     }
 
     // The overlay's look lives in Style (Style.swift), adjustable in the Style Tuner window.

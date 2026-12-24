@@ -37,7 +37,11 @@ final class OverlayController {
     /// Glide mode: when each panel started its glide.
     private var glideStarted: [CGWindowID: Date] = [:]
     static let glideDuration: TimeInterval = 0.35
+    /// Panels that faded out, kept for the next show (at most one per window shown).
+    private var spare: [OverlayPanel] = []
     private var transitionStart: Date?
+    /// Auto-shown into an App Exposé that may still be moving: new panels wait to arrive.
+    private var revealOnArrival = false
     /// Panels still hidden, waiting for their window to arrive.
     private var waiting: Set<CGWindowID> = []
     /// Where each waiting window will end up, when known (closing).
@@ -64,6 +68,10 @@ final class OverlayController {
     static let startingGrace: TimeInterval = 60
 
     /// The overlays are up: there are Kiro windows, visible or minimized.
+    /// Shown by the App Exposé watcher, not by holding keys.
+    private(set) var isAuto = false
+
+
     private(set) var isShowing = false {
         didSet { if isShowing != oldValue { onShowingChanged?(isShowing) } }
     }
@@ -73,7 +81,7 @@ final class OverlayController {
     /// A shelf tile was clicked. Restoring its window ends App Exposé, but the click is
     /// Kiro Meter's own, so the global click monitor that notices other clicks doesn't see
     /// it. Set by AppDelegate to tell AppExpose.
-    var shelfClicked: (() -> Void)?
+    var shelfClicked: ((CGWindowID?, Color, CGRect) -> Void)?
 
     /// Windows the user clicked while the overlays are up. A click puts that window in
     /// front and its overlay away, the same in plain overlays and in App Exposé: there the
@@ -85,25 +93,36 @@ final class OverlayController {
     /// NSEvent.mouseLocation). Puts away the overlay of the topmost window under the
     /// pointer; in App Exposé the panels sit on their windows' Exposé frames (hidden ones
     /// keep following too), so they tell which window it is.
-    func noteClick(at point: NSPoint, inExpose: Bool) {
-        guard isShowing else { return }
+    /// Returns the clicked Kiro window and its project color, for the rim flash.
+    @discardableResult
+    func noteClick(at point: NSPoint, inExpose: Bool) -> (id: CGWindowID, color: Color)? {
+        guard isShowing else { return nil }
         if !inExpose {
             // Ask macOS which window is really on top there: another app's window may
             // cover part of a Kiro window (and its overlay, which sits just above it).
             let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
             let topLeft = CGPoint(x: point.x, y: primaryHeight - point.y)
-            guard let id = KiroWindows.topmostWindow(at: topLeft), panels[id] != nil else { return }
+            guard let id = KiroWindows.topmostWindow(at: topLeft), let p = panels[id] else { return nil }
+            let color = p.model.color
             dismiss(id)
-            return
+            return (id, color)
         }
         // In App Exposé only Kiro's windows are shown, at the frames their panels follow.
+        // The closing transition fades everything out and leaves this one out.
+        guard let hit = overlaidWindow(at: point) else { return nil }
+        dismissed.insert(hit.id)
+        return hit
+    }
+
+    /// The window under `point` (Cocoa screen coordinates) among the overlaid ones, with
+    /// its project color: the topmost panel there. In App Exposé the panels sit on their
+    /// windows' Exposé frames, hidden ones too.
+    func overlaidWindow(at point: NSPoint) -> (id: CGWindowID, color: Color)? {
+        guard isShowing else { return nil }
         for w in windows {  // front to back
-            guard let p = panels[w.windowNumber], p.frame.contains(point) else { continue }
-            dismissed.insert(w.windowNumber)
-            // In Exposé the closing transition fades everything out and leaves this one out.
-            if !inExpose { dismiss(w.windowNumber) }
-            return
+            if let p = panels[w.windowNumber], p.frame.contains(point) { return (w.windowNumber, p.model.color) }
         }
+        return nil
     }
 
     private func dismiss(_ id: CGWindowID) {
@@ -120,7 +139,7 @@ final class OverlayController {
     /// Minimized Kiro windows, shown on the shelf (Shelf.swift) instead of an overlay.
     private var minimized: [MinimizedKiroWindow] = []
     private let shelf = Shelf()
-    private var restoreRelist: Timer?
+    private var restoreRelist: PollUntil?
 
     /// The covered windows' frames as last seen (top-left-origin).
     var windowFrames: [CGWindowID: CGRect] {
@@ -132,10 +151,10 @@ final class OverlayController {
     private var watchTimer: Timer?
 
     init() {
-        shelf.onRestore = { [weak self] in self?.relistAfterRestore() }
-        shelf.onClick = { [weak self] id in
+        shelf.onRestore = { [weak self] id in self?.relistAfterRestore(id) }
+        shelf.onClick = { [weak self] id, color, home in
             if let id { self?.dismissed.insert(id) }
-            self?.shelfClicked?()
+            self?.shelfClicked?(id, color, home)
         }
         watchTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -151,7 +170,17 @@ final class OverlayController {
         didSet { if !pinned { hide() } }
     }
 
-    func show() {
+    /// Shown by the App Exposé watcher (`auto`), or by keys / the menu. Holding the keys
+    /// while auto-shown takes over: the overlays then go away when the keys are released.
+    func show(auto: Bool = false) {
+        isAuto = auto && (isAuto || !isShowing)
+        // Auto-shown into App Exposé: its windows may still settle a few pixels.
+        revealOnArrival = auto && !isShowing
+        if isShowing {
+            // Already up (auto, then the keys): keep the panels, just refresh.
+            render(records: WindowRecordStore.load())
+            return
+        }
         windows = KiroWindows.list()
         minimized = Settings.showShelf ? KiroWindows.minimized() : []
         KiroTheme.shared.reload()  // fallback for windows whose extension has no themeKind yet
@@ -241,6 +270,7 @@ final class OverlayController {
         guard isShowing else { return }
         // A close that cuts an opening short keeps that transition's mode.
         if transitionStart == nil { transitionMode = Self.exposeTransition }
+        revealOnArrival = false
         transitionStart = Date()
         revealedAt = [:]
         lastSeen = [:]
@@ -308,6 +338,7 @@ final class OverlayController {
             if transitionMode == .fade { for id in waiting { panels[id]?.fadeIn() } }
         }
         transitionStart = nil
+        revealOnArrival = false
         glideStarted = [:]
         waiting = []
         destinations = [:]
@@ -325,21 +356,29 @@ final class OverlayController {
     }
 
     private func tearDown() {
+        isAuto = false
         refreshTimer?.invalidate()
         refreshTimer = nil
         followLink?.invalidate()
         followLink = nil
         transitionStart = nil
+        revealOnArrival = false
         dismissed = []
         waiting = []
         destinations = [:]
         lastSeen = [:]
         preExposeFrames = [:]
         glideStarted = [:]
-        // Shown again during the fade? Those get new panels; these were already dropped.
-        for p in panels.values { p.fadeOut() }
+        // Shown again during the fade? Those take other panels; these come back to `spare`
+        // once they are out.
+        for p in panels.values {
+            p.fadeOut { [weak self] in
+                p.park()
+                self?.spare.append(p)
+            }
+        }
         panels.removeAll()
-        restoreRelist?.invalidate()
+        restoreRelist?.cancel()
         restoreRelist = nil
         shelf.hide()
         isShowing = false
@@ -363,18 +402,19 @@ final class OverlayController {
         shelf.show(items)
     }
 
-    /// A restored window takes a moment to come back on screen; then it gets its overlay.
-    private func relistAfterRestore() {
-        restoreRelist?.invalidate()
-        restoreRelist = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }  // tearDown cancels this when the overlays go away
-                self.windows = KiroWindows.list()
-                self.minimized = Settings.showShelf ? KiroWindows.minimized() : []
-                self.render(records: WindowRecordStore.load())
-                // Exposé closing raised the Kiro windows over their panels.
-                self.restack()
-            }
+    /// A restored window takes a moment to come back on screen (about 1.5 s in App
+    /// Exposé); once it is there (or after 3 s), the window list and the shelf are read
+    /// again. Before, this waited a fixed 0.6 s, often too early.
+    private func relistAfterRestore(_ id: CGWindowID?) {
+        restoreRelist = PollUntil(every: 0.05, timeout: 3, until: {
+            id.map { !KiroWindows.frames(of: [$0]).isEmpty } ?? false
+        }) { [weak self] _ in
+            guard let self, self.isShowing else { return }  // tearDown cancels this too
+            self.windows = KiroWindows.list()
+            self.minimized = Settings.showShelf ? KiroWindows.minimized() : []
+            self.render(records: WindowRecordStore.load())
+            // Exposé closing raised the Kiro windows over their panels.
+            self.restack()
         }
     }
 
@@ -384,7 +424,9 @@ final class OverlayController {
         // Back to front, so each panel can be placed right above its own window.
         for w in windows.reversed() where !dismissed.contains(w.windowNumber) {
             let model = Self.model(for: w, records: records)
-            let panel = panels[w.windowNumber] ?? OverlayPanel(model: model)
+            // Reuse a panel from an earlier show: building one (an NSHostingView) takes
+            // ~20 ms, which held up the overlays in App Exposé.
+            let panel = panels[w.windowNumber] ?? spare.popLast() ?? OverlayPanel(model: model)
             panel.update(model)
             if panels[w.windowNumber] == nil {
                 panels[w.windowNumber] = panel
@@ -394,6 +436,9 @@ final class OverlayController {
                 panel.level = .normal
                 panel.alphaValue = 0
                 panel.order(.above, relativeTo: Int(w.windowNumber))
+                // Auto-shown: App Exposé's windows are already where they land, give or
+                // take its last few pixels of settling, which glide in (`nudgeWindow`).
+                if revealOnArrival { revealedAt[w.windowNumber] = Date() }
                 panel.fadeIn()
             }
         }

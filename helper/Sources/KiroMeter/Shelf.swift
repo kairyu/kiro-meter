@@ -23,10 +23,12 @@ final class Shelf {
     /// minimized from (its frame is still reported), else the screen with the pointer.
     private var panels: [CGDirectDisplayID: ShelfPanel] = [:]
     private var itemsByScreen: [CGDirectDisplayID: [Item]] = [:]
-    /// Called when a tile is clicked, before its window is restored, with that window.
-    var onClick: ((CGWindowID?) -> Void)?
-    /// Called after a tile was clicked and its window restored.
-    var onRestore: (() -> Void)?
+    /// Called when a tile is clicked, before its window is restored, with that window, its
+    /// project color and where it comes back (its frame before it was minimized).
+    var onClick: ((CGWindowID?, Color, CGRect) -> Void)?
+    /// Called after a tile was clicked and its window restored (asked to; it takes macOS a
+    /// moment to bring it back on screen).
+    var onRestore: ((CGWindowID?) -> Void)?
 
     var isShowing: Bool { !panels.isEmpty }
 
@@ -67,7 +69,8 @@ final class Shelf {
     private func restore(_ index: Int, on id: CGDirectDisplayID) {
         DebugLog.write("shelf click: tile \(index) on display \(id), \(itemsByScreen[id]?.count ?? 0) tiles")
         guard var group = itemsByScreen[id], group.indices.contains(index) else { return }
-        onClick?(group[index].window.windowNumber)
+        let restored = group[index].window.windowNumber
+        onClick?(restored, group[index].model.color, group[index].window.frame)
         group[index].window.restore()
         group.remove(at: index)
         if group.isEmpty {
@@ -78,7 +81,7 @@ final class Shelf {
             itemsByScreen[id] = group
             panels[id]?.update(group.map(\.model))
         }
-        onRestore?()
+        onRestore?(restored)
     }
 }
 

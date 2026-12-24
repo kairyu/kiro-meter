@@ -23,15 +23,25 @@ final class AppExpose {
     /// is drawn elsewhere; clicking a window ends Exposé and puts them all back.
     private var baseline: [CGWindowID: CGRect] = [:]
     private var startedAt: Date?
-    private var pending: Timer?
-    private var tries = 0
+    /// Waiting for Kiro to come to the front before toggling.
+    private var pending: PollUntil?
 
     var isAvailable: Bool { send != nil }
 
-    /// Kiro Meter started Exposé and it is still up (a click on a window ends it).
+    /// App Exposé is up: Kiro Meter started (or adopted) it and it is still up, or the
+    /// watcher saw the user open it another way.
     var isUp: Bool {
+        if detectedUp { return true }
         guard let started = startedAt else { return false }
         return Date().timeIntervalSince(started) < 0.6 || isStillUp()
+    }
+
+    /// Kiro Meter started (or adopted) the App Exposé that is up.
+    var startedByUs: Bool { startedAt != nil || pending != nil }
+
+    /// The watcher saw App Exposé up that Kiro Meter didn't start (trackpad, ⌃↓, Dock).
+    var detectedUp = false {
+        didSet { if detectedUp != oldValue { onChange?() } }
     }
 
     /// Puts the overlays back above their windows. Called when Exposé starts: bringing Kiro
@@ -50,6 +60,14 @@ final class AppExpose {
         guard send != nil, startedAt == nil, pending == nil,
             let kiro = NSRunningApplication.runningApplications(withBundleIdentifier: KiroWindows.bundleId).first
         else { return }
+        // Already up (the user opened it): adopt it instead of toggling, which would close
+        // it and from then on invert press and release. Letting go of the key ends it.
+        if detectedUp || KiroWindows.exposeMode(KiroWindows.screenSignature()) == .appExpose {
+            baseline = KiroWindows.realFrames()
+            startedAt = .distantPast
+            onChange?()
+            return
+        }
         baseline = frames
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == kiro.processIdentifier {
             toggle()
@@ -60,17 +78,11 @@ final class AppExpose {
         AXUIElementSetAttributeValue(
             AXUIElementCreateApplication(kiro.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         let pid = kiro.processIdentifier
-        tries = 0
-        pending = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.tries += 1
-                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-                guard front || self.tries >= 10 else { return }
-                self.pending?.invalidate()
-                self.pending = nil
-                if front { self.toggle() }
-            }
+        pending = PollUntil(every: 0.05, timeout: 0.5, until: {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        }) { [weak self] front in
+            self?.pending = nil
+            if front { self?.toggle() }
         }
     }
 
@@ -81,21 +93,23 @@ final class AppExpose {
     func endedByUser() {
         guard startedAt != nil || pending != nil else { return }
         if startedAt != nil { onTransition?(false) }
-        pending?.invalidate()
+        pending?.cancel()
         pending = nil
         startedAt = nil
+        detectedUp = false
         baseline = [:]
         onChange?()
     }
 
     /// Ends Exposé if Kiro Meter started it and it is still up (not ended by a click).
     func exit() {
-        pending?.invalidate()
+        pending?.cancel()
         pending = nil
         guard let started = startedAt else { return }
         startedAt = nil
         // Within the entry animation the frames may not have moved yet; Exposé is up.
         if Date().timeIntervalSince(started) < 0.6 || isStillUp() { toggle(recordStart: false) }
+        detectedUp = false
         baseline = [:]
         onChange?()
     }
@@ -123,6 +137,82 @@ final class AppExpose {
                 guard let self, self.startedAt != nil else { return }
                 self.restack?()
             }
+        }
+    }
+}
+
+/// Watches for App Exposé that Kiro Meter didn't start, so the overlays can show there by
+/// themselves ("Show Overlays in App Exposé Automatically"). Reads the window list 4 times
+/// a second, 30 times a second for a moment after Kiro's windows move (App Exposé's jump),
+/// and asks Accessibility only when those frames changed since the last look. A mode is
+/// reported on the first look that sees it: the tiles themselves wait until each window
+/// has arrived (OverlayController), so there is no settling wait here.
+@MainActor
+final class ExposeWatcher {
+    var onChange: ((KiroWindows.ExposeMode) -> Void)?
+    private(set) var mode = KiroWindows.ExposeMode.none
+    private var timer: Timer?
+    private var lastSig = KiroWindows.ScreenSignature()
+    /// Other apps' frames from the last look that saw no Exposé, to tell Mission Control
+    /// (they move) from App Exposé (they fade out in place).
+    private var othersBefore: [CGWindowID: CGRect] = [:]
+    private var lastRaw = KiroWindows.ExposeMode.none
+    private var lastScaled = false
+    /// Fast looks until then (set when something moved).
+    private var fastUntil = Date.distantPast
+    private var fast = false
+    static let slowInterval: TimeInterval = 0.25
+    static let fastInterval: TimeInterval = 1.0 / 30
+    static let fastFor: TimeInterval = 1.0
+
+    var isRunning: Bool { timer != nil }
+
+    func start() {
+        guard timer == nil else { return }
+        schedule(fast: false)
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        lastSig = KiroWindows.ScreenSignature()
+        othersBefore = [:]
+        if mode != .none {
+            mode = .none
+            onChange?(.none)
+        }
+    }
+
+    private func schedule(fast: Bool) {
+        timer?.invalidate()
+        self.fast = fast
+        let t = Timer(timeInterval: fast ? Self.fastInterval : Self.slowInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.look() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func look() {
+        let sig = KiroWindows.screenSignature()
+        // Only Kiro's own windows moving can start App Exposé or Mission Control. Other
+        // apps' windows change all the time (they kept the watcher at 30 looks a second),
+        // so they only matter once Kiro's windows are scaled.
+        let kiroMoved = sig.kiro != lastSig.kiro
+        if kiroMoved {
+            lastScaled = KiroWindows.kiroScaled(sig.kiro)  // the Accessibility read
+            fastUntil = Date().addingTimeInterval(Self.fastFor)
+        }
+        let raw: KiroWindows.ExposeMode =
+            lastScaled ? KiroWindows.classify(sig, othersBefore: othersBefore) : .none
+        if raw == .none { othersBefore = sig.others }
+        lastSig = sig
+        lastRaw = raw
+        let wantFast = Date() < fastUntil
+        if wantFast != fast { schedule(fast: wantFast) }
+        if raw != mode {
+            mode = raw
+            onChange?(raw)
         }
     }
 }

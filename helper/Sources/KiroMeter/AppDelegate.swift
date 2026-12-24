@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import ApplicationServices
 import KiroMeterCore
 
@@ -12,7 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var holdTimer: Timer?
     private var monitors: [Any] = []
     private let clickFilter = ClickFilter()
-    private var permissionTimer: Timer?
+    private let exposeWatcher = ExposeWatcher()
+    private let highlight = WindowHighlight()
+    private var permissionWait: PollUntil?
     private lazy var tuner = StyleTunerController(overlays: overlays)
     private lazy var about = AboutController(openTuner: { [weak self] in self?.tuner.show() })
     private var updater: AppUpdater?
@@ -31,11 +34,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         expose.restack = { [weak self] in self?.overlays.restack() }
         expose.onChange = { [weak self] in self?.overlays.refreshShelf() }
         // While the overlays are up the combo is held, so a click would be a Control-click.
-        overlays.onShowingChanged = { [weak self] showing in
-            self?.clickFilter.setActive(showing && Settings.combo.contains(.control))
-        }
+        // Not when shown by App Exposé alone: then Control isn't held for us, and a real
+        // Control-click must still work.
+        overlays.onShowingChanged = { [weak self] _ in self?.updateClickFilter() }
+        exposeWatcher.onChange = { [weak self] mode in self?.exposeModeChanged(mode) }
+        if Settings.autoExpose { exposeWatcher.start() }
         expose.onTransition = { [weak self] opening in self?.overlays.beginTransition(opening: opening) }
-        overlays.shelfClicked = { [weak self] in self?.expose.endedByUser() }
+        overlays.shelfClicked = { [weak self] id, color, home in
+            guard let self else { return }
+            self.expose.endedByUser()
+            // The restored window gets the rim too, once it is back where it was. (Restoring
+            // takes ~1.5 s in App Exposé, so allow longer than for a click.)
+            if let id {
+                self.highlight.flash(
+                    over: id, color: color, cornerRadius: Style.shared.windowCornerRadius, whenAt: home, timeout: 3)
+            }
+        }
 
         overlays.shelfWanted = { [weak self] in self?.expose.isUp ?? false }
         updater = AppUpdater()
@@ -60,14 +74,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // a mutable global that Swift 6 strict concurrency rejects.
             let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
-            permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard AXIsProcessTrusted() else { return }
-                    self?.permissionTimer?.invalidate()
-                    self?.permissionTimer = nil
-                    // Global monitors registered before trust was granted receive nothing.
-                    self?.installMonitors()
-                }
+            permissionWait = PollUntil(every: 2, until: { AXIsProcessTrusted() }) { [weak self] _ in
+                // Global monitors registered before trust was granted receive nothing.
+                self?.installMonitors()
             }
         }
     }
@@ -95,7 +104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown], handler: { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.overlays.noteClick(at: NSEvent.mouseLocation, inExpose: self.expose.isUp)
+                    let inExpose = self.expose.isUp
+                    if let hit = self.overlays.noteClick(at: NSEvent.mouseLocation, inExpose: inExpose) {
+                        self.flashWhenHome(hit.id, color: hit.color, inExpose: inExpose)
+                    }
                     self.expose.endedByUser()
                 }
             })
@@ -105,6 +117,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handle(_ event: NSEvent) {
+        if Settings.combo.isEmpty {
+            if event.type == .keyDown, event.keyCode == 53 { expose.endedByUser() }
+            return
+        }
         let action: HoldDetector.Action
         // The keys physically held, not the event's flags: the click filter takes Control off
         // clicks, and macOS then reports a flagsChanged without it although the key is
@@ -117,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             action = detector.keyDown(held)
         default: return
         }
+        if action != .none { updateClickFilter() }
         switch action {
         case .none: break
         case .arm:
@@ -128,6 +145,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .disarm:
             holdTimer?.invalidate()
             holdTimer = nil
+            // Releasing the keys always puts the overlays away, also ones App Exposé showed by
+            // itself: detection only sets the starting state, the keys change it from there
+            // (the same way ⌘ takes over an App Exposé the user opened). They show again the
+            // next time App Exposé opens.
             expose.exit()
             overlays.hide()
         case .extraOn:
@@ -143,7 +164,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// already down (it may have been pressed first, or together with the combo).
     private func holdTimeUp() {
         overlays.show()
+        updateClickFilter()
         if detector.extraHeld, overlays.isShowing { expose.enter(frames: overlays.windowFrames) }
+    }
+
+    /// The watcher settled on a new mode.
+    private func exposeModeChanged(_ mode: KiroWindows.ExposeMode) {
+        let up = mode == .appExpose
+        // Only an App Exposé Kiro Meter didn't start counts as "detected".
+        expose.detectedUp = up && !expose.startedByUs
+        if up, !overlays.isShowing { overlays.show(auto: true) }
+        if !up, overlays.isAuto { overlays.hide() }
+        overlays.refreshShelf()
+        updateClickFilter()
+    }
+
+    /// Any click on a Kiro window while the overlays are up: the window gets a rim in its
+    /// project color, so it is easy to find among many. In App Exposé (however it was
+    /// opened) once the window is back at its real frame; otherwise right away.
+    private func flashWhenHome(_ id: CGWindowID, color: Color, inExpose: Bool) {
+        guard let home = inExpose ? KiroWindows.realFrames()[id] : KiroWindows.frames(of: [id])[id] else { return }
+        highlight.flash(over: id, color: color, cornerRadius: Style.shared.windowCornerRadius, whenAt: home)
+    }
+
+    /// Control is dropped from clicks only while the keys are what shows the overlays.
+    private func updateClickFilter() {
+        clickFilter.setActive(overlays.isShowing && !overlays.isAuto && Settings.combo.contains(.control))
     }
 
     private static func makeDetector() -> HoldDetector {
@@ -163,10 +209,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let header = NSMenuItem(title: "Kiro Meter: hold \(Settings.combo.label) to show every window", action: nil, keyEquivalent: "")
+        let headerTitle = Settings.combo.isEmpty
+            ? (Settings.autoExpose ? "Kiro Meter: shows every window in App Exposé" : "Kiro Meter: no key combo set")
+            : "Kiro Meter: hold \(Settings.combo.label) to show every window"
+        let header = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
-        if expose.isAvailable, let extra = Settings.exposeKey {
+        if expose.isAvailable, !Settings.combo.isEmpty, let extra = Settings.exposeKey {
             let hint = NSMenuItem(title: "Also hold \(extra.label) to spread the windows (App Exposé)", action: nil, keyEquivalent: "")
             hint.isEnabled = false
             menu.addItem(hint)
@@ -196,6 +245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             it.state = c == Settings.combo ? .on : .off
             comboMenu.addItem(it)
         }
+        comboMenu.addItem(.separator())
+        let noCombo = item("None", #selector(pickCombo(_:)))
+        noCombo.tag = -1
+        noCombo.state = Settings.combo.isEmpty ? .on : .off
+        noCombo.toolTip = "Holding keys does nothing; the overlays show only in App Exposé (if on) and from this menu."
+        comboMenu.addItem(noCombo)
         let comboItem = NSMenuItem(title: "Key Combo", action: nil, keyEquivalent: "")
         comboItem.submenu = comboMenu
         menu.addItem(comboItem)
@@ -203,18 +258,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if expose.isAvailable {
             let exposeMenu = NSMenu()
             exposeMenu.autoenablesItems = false
-            let current = Settings.exposeKey
+            let current = Settings.combo.isEmpty ? nil : Settings.exposeKey
             for (i, c) in Settings.exposeChoices.enumerated() {
                 let it = item("\(c.key.label) \(c.name)", #selector(pickExposeKey(_:)))
                 it.tag = i
                 it.state = c.key == current ? .on : .off
-                it.isEnabled = c.key.isDisjoint(with: Settings.combo)  // part of the combo
+                // Not part of the combo, and only with a combo to add it to.
+                it.isEnabled = !Settings.combo.isEmpty && c.key.isDisjoint(with: Settings.combo)
                 exposeMenu.addItem(it)
             }
             exposeMenu.addItem(.separator())
             let off = item("Off", #selector(pickExposeKey(_:)))
             off.tag = -1
             off.state = current == nil ? .on : .off
+            off.isEnabled = !Settings.combo.isEmpty
             exposeMenu.addItem(off)
             let exposeItem = NSMenuItem(title: "App Exposé Key", action: nil, keyEquivalent: "")
             exposeItem.submenu = exposeMenu
@@ -231,6 +288,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let holdItem = NSMenuItem(title: "Hold Time", action: nil, keyEquivalent: "")
         holdItem.submenu = holdMenu
         menu.addItem(holdItem)
+        if expose.isAvailable {
+            let auto = item("Show Overlays in App Exposé Automatically", #selector(toggleAutoExpose))
+            auto.state = Settings.autoExpose ? .on : .off
+            auto.toolTip = "Also show the overlays when Kiro is in App Exposé opened another way (trackpad, ⌃↓, Dock), without holding any keys. The App Exposé Key works either way. Checks the window list 4 times a second while on."
+            menu.addItem(auto)
+        }
 
         let indicatorItem = item("Show Status Indicator", #selector(toggleStatusIndicator))
         indicatorItem.state = Settings.showStatusIndicator ? .on : .off
@@ -274,8 +337,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return it
     }
 
+    @objc private func toggleAutoExpose() {
+        Settings.autoExpose.toggle()
+        if Settings.autoExpose { exposeWatcher.start() } else { exposeWatcher.stop() }
+    }
+
     @objc private func pickCombo(_ sender: NSMenuItem) {
-        Settings.combo = Settings.combos[sender.tag]
+        Settings.combo = sender.tag >= 0 ? Settings.combos[sender.tag] : []
         detector = Self.makeDetector()
     }
 

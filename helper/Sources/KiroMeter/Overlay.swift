@@ -121,6 +121,14 @@ struct OverlayView: View {
     private var style: Style { Style.shared }
 
     var body: some View {
+        if appear?.parked == true {
+            Color.clear
+        } else {
+            overlay
+        }
+    }
+
+    private var overlay: some View {
         ZStack {
             Backdrop(
                 cornerRadius: style.windowCornerRadius, blurRadius: style.blurRadius,
@@ -401,6 +409,9 @@ struct Backdrop: NSViewRepresentable {
 @Observable
 final class OverlayAppear {
     var shown = false
+    /// Kept for reuse while off screen: draws nothing, so a running window's spinning
+    /// gear (a TimelineView) stops redrawing. Spare panels did that 60 times a second.
+    var parked = false
 }
 
 /// A click-through panel sitting on top of one Kiro window.
@@ -441,8 +452,12 @@ final class OverlayPanel: NSPanel {
         if pointer.location != p { pointer.location = p }
     }
 
+    /// Off screen for reuse: stop drawing (see OverlayAppear.parked).
+    func park() { appear.parked = true }
+
     /// Fades in from transparent, the tile growing to full size.
     func fadeIn() {
+        appear.parked = false
         alphaValue = 0
         // Lay the content out at the panel's current size first, so nothing but the fade
         // and the scale moves.
@@ -460,20 +475,26 @@ final class OverlayPanel: NSPanel {
 
     /// Fades out, the tile shrinking a little, then leaves the screen (with `remove`;
     /// without it the panel stays ordered in, invisible, to fade back in later).
-    func fadeOut(remove: Bool = true) {
+    func fadeOut(remove: Bool = true, then done: (@MainActor () -> Void)? = nil) {
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = Self.fadeOutDuration
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             animator().alphaValue = 0
         } completionHandler: { [weak self] in
             guard remove else { return }
-            MainActor.assumeIsolated { self?.orderOut(nil) }
+            MainActor.assumeIsolated {
+                self?.orderOut(nil)
+                done?()
+            }
         }
         appear.shown = false
     }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    /// What the panel shows now.
+    var model: OverlayModel { host.rootView.model }
 
     func update(_ model: OverlayModel) {
         if host.rootView.model != model { host.rootView = OverlayView(model: model, appear: appear, pointer: pointer) }
@@ -488,5 +509,105 @@ extension Color {
     init?(readableHex hex: String?) {
         guard let c = RGB(hex: hex)?.readableOnDark() else { return nil }
         self.init(red: c.r, green: c.g, blue: c.b)
+    }
+}
+
+/// A rim in a project's color around a window, pulsing once and fading out. Marks the
+/// window just picked in an App Exposé Kiro Meter didn't open: the overlays go away with
+/// that App Exposé, so without it the picked window is hard to find among many.
+@MainActor
+final class WindowHighlight {
+    private var panel: NSPanel?
+    private var hideTimer: Timer?
+    private var waiting: PollUntil?
+    static let duration: TimeInterval = 1.1
+
+    /// Flashes once the window is at `home` (top-left-origin, within 0.5 pt), or after
+    /// `timeout` wherever it is; nothing if it is not on screen then (closed, minimized).
+    /// After App Exposé or a restore that is when the window is back; otherwise it is
+    /// there already.
+    func flash(
+        over windowNumber: CGWindowID, color: Color, cornerRadius: Double, whenAt home: CGRect,
+        timeout: TimeInterval = 1.5
+    ) {
+        func at(_ r: CGRect?) -> Bool {
+            guard let r else { return false }
+            return abs(r.minX - home.minX) <= 0.5 && abs(r.minY - home.minY) <= 0.5 && abs(r.width - home.width) <= 0.5
+        }
+        waiting = PollUntil(every: 1.0 / 60, timeout: timeout, until: { at(KiroWindows.frames(of: [windowNumber])[windowNumber]) }) {
+            [weak self] _ in
+            guard let frame = KiroWindows.frames(of: [windowNumber])[windowNumber] else { return }
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+            self?.flash(
+                over: windowNumber, frame: Geometry.cocoaRect(fromTopLeft: frame, primaryScreenHeight: primaryHeight),
+                color: color, cornerRadius: cornerRadius)
+        }
+    }
+
+    /// `frame` in Cocoa screen coordinates; the rim is drawn just inside it.
+    func flash(over windowNumber: CGWindowID, frame: CGRect, color: Color, cornerRadius: Double) {
+        hide()
+        let p = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = true
+        p.isReleasedWhenClosed = false
+        p.hidesOnDeactivate = false
+        p.animationBehavior = .none
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        p.level = .normal
+        p.contentView = NSHostingView(rootView: RimFlash(color: color, cornerRadius: cornerRadius))
+        p.order(.above, relativeTo: Int(windowNumber))
+        panel = p
+        // The click raises the window a moment later, over the rim: keep putting the rim
+        // back above it while it shows.
+        let start = Date()
+        hideTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if Date().timeIntervalSince(start) >= Self.duration { return self.hide() }
+                self.panel?.order(.above, relativeTo: Int(windowNumber))
+            }
+        }
+    }
+
+    func hide() {
+        hideTimer?.invalidate()
+        hideTimer = nil
+        panel?.orderOut(nil)
+        panel = nil
+    }
+}
+
+/// The rim: swells and glows, then thins and fades out, over `WindowHighlight.duration`.
+private struct RimFlash: View {
+    let color: Color
+    let cornerRadius: Double
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        Color.clear
+            .keyframeAnimator(initialValue: Pulse(), repeating: false) { content, v in
+                content.overlay {
+                    shape.strokeBorder(color, lineWidth: 3 + 5 * v.swell)
+                        .shadow(color: color.opacity(0.9 * v.swell), radius: 20 * v.swell)
+                        .opacity(v.opacity)
+                }
+            } keyframes: { _ in
+                KeyframeTrack(\.swell) {
+                    CubicKeyframe(1, duration: 0.25)
+                    CubicKeyframe(0, duration: 0.5)
+                }
+                KeyframeTrack(\.opacity) {
+                    CubicKeyframe(1, duration: 0.75)
+                    CubicKeyframe(0, duration: 0.3)
+                }
+            }
+    }
+
+    struct Pulse {
+        var swell = 0.0
+        var opacity = 1.0
     }
 }

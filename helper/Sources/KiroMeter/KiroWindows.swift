@@ -61,9 +61,15 @@ struct MinimizedKiroWindow {
 enum KiroWindows {
     static let bundleId = "dev.kiro.desktop"
 
+    /// Kiro's process ids, cached for 2 s: asking NSRunningApplication on every look of the
+    /// App Exposé watcher was a large part of its CPU use.
     static func kiroPids() -> [pid_t] {
-        NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).map(\.processIdentifier)
+        if let c = pidCache, Date().timeIntervalSince(c.at) < 2 { return c.pids }
+        let pids = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).map(\.processIdentifier)
+        pidCache = (pids, Date())
+        return pids
     }
+    nonisolated(unsafe) private static var pidCache: (pids: [pid_t], at: Date)?
 
     /// The topmost normal window (layer 0) of any app at `point` (top-left-origin), skipping
     /// Kiro Meter's own panels, which are click-through. So a click on another app's window
@@ -118,6 +124,86 @@ enum KiroWindows {
     /// Current frames of the given windows (top-left-origin), from CGWindowList only. No
     /// Accessibility calls, so it is cheap enough to poll while the overlay is up. A window
     /// that is gone (closed, minimized, moved to another Space) is missing from the result.
+    /// What the screen shows right now, as far as Kiro is concerned.
+    enum ExposeMode: Equatable { case none, appExpose, missionControl }
+
+    /// The on-screen frames of Kiro's normal windows and of other apps' normal windows,
+    /// cheap (CGWindowList only). Input for `exposeMode`.
+    struct ScreenSignature: Equatable {
+        var kiro: [CGWindowID: CGRect] = [:]
+        var others: [CGWindowID: CGRect] = [:]
+    }
+
+    static func screenSignature() -> ScreenSignature {
+        let pids = Set(kiroPids())
+        let me = ProcessInfo.processInfo.processIdentifier
+        let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]]) ?? []
+        var sig = ScreenSignature()
+        for w in info where (w[kCGWindowLayer as String] as? Int) == 0 {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != me,
+                let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
+                let r = CGRect(dictionaryRepresentation: boundsDict)
+            else { continue }
+            guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { continue }
+            if pids.contains(pid) {
+                sig.kiro[id] = r
+            } else if (w[kCGWindowOwnerName as String] as? String) != "WindowManager", r.width >= 50, r.height >= 50 {
+                sig.others[id] = r
+            }
+        }
+        return sig
+    }
+
+    /// App Exposé or Mission Control, told from the window list (verified on macOS 27):
+    /// in both, CGWindowList reports Kiro's windows scaled down while Accessibility still
+    /// reports their real size. The other apps' windows tell the two apart (sampled frame
+    /// by frame): App Exposé shrinks them away and drops them from the list after ~0.35 s;
+    /// Mission Control spreads them out and keeps them. Where they shrink to is no help (with
+    /// many windows, App Exposé uses many spots). So: none of them moved compared with
+    /// `othersBefore` (their frames before Exposé), or none left, means App Exposé.
+    /// Costs one Accessibility read per Kiro window.
+    static func exposeMode(_ sig: ScreenSignature, othersBefore: [CGWindowID: CGRect]? = nil) -> ExposeMode {
+        guard kiroScaled(sig.kiro) else { return .none }
+        return classify(sig, othersBefore: othersBefore)
+    }
+
+    /// Whether CGWindowList shows Kiro's windows smaller than Accessibility says they are
+    /// (App Exposé or Mission Control). The Accessibility read is the costly part.
+    static func kiroScaled(_ kiro: [CGWindowID: CGRect]) -> Bool {
+        guard !kiro.isEmpty else { return false }
+        var real: [CGWindowID: CGSize] = [:]
+        for pid in kiroPids() {
+            for w in axWindows(pid: pid) where !w.minimized { if let id = w.id { real[id] = w.frame.size } }
+        }
+        return kiro.contains { id, cg in
+            guard let ax = real[id], ax.width > 0 else { return false }
+            return cg.width < ax.width - 4
+        }
+    }
+
+    /// With Kiro's windows scaled: App Exposé or Mission Control, from the other apps'
+    /// windows alone (cheap).
+    static func classify(_ sig: ScreenSignature, othersBefore: [CGWindowID: CGRect]?) -> ExposeMode {
+        // No baseline (asked once, not watched): any other window on screen means Mission
+        // Control, which is right once App Exposé has settled and dropped them.
+        guard let before = othersBefore else { return sig.others.isEmpty ? .appExpose : .missionControl }
+        func near(_ a: CGRect, _ b: CGRect) -> Bool {
+            abs(a.width - b.width) <= 4 && abs(a.minX - b.minX) <= 4 && abs(a.minY - b.minY) <= 4
+        }
+        let moved = sig.others.filter { id, r in before[id].map { !near(r, $0) } ?? true }.map(\.value)
+        return moved.isEmpty ? .appExpose : .missionControl
+    }
+
+    /// The real (unscaled) frames of Kiro's windows, top-left-origin, from Accessibility.
+    static func realFrames() -> [CGWindowID: CGRect] {
+        var out: [CGWindowID: CGRect] = [:]
+        for pid in kiroPids() {
+            for w in axWindows(pid: pid) where !w.minimized { if let id = w.id { out[id] = w.frame } }
+        }
+        return out
+    }
+
     static func frames(of ids: Set<CGWindowID>) -> [CGWindowID: CGRect] {
         guard !ids.isEmpty else { return [:] }
         let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)

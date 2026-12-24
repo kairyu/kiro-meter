@@ -41,7 +41,7 @@ The app installs its bundled extension only when that version is newer than the 
 | environment `homebrew-tap` | required reviewer | **not set yet**: GitHub's free plan allows required reviewers on public repos only, and this repo is private. Once it is public, add yourself (Settings → Environments → homebrew-tap → Required reviewers), as on anyway-connect. |
 | repo variable | `HOMEBREW_TAP_APPROVAL` | **not set yet**: set to `true` right after adding the reviewer. Until then publish-tap is skipped, so nothing is published without your approval. |
 | repo variable | `SPARKLE_SIGNING_CONFIGURED` | `true` |
-| environment `homebrew-tap` | secret `OVSX_PAT` | **not set yet**: an [Open VSX](https://open-vsx.org) access token. Needs an Open VSX account (sign in with GitHub, sign the Eclipse publisher agreement), the namespace `kairyu` (`npx ovsx create-namespace kairyu -p <token>`), then `gh secret set OVSX_PAT --env homebrew-tap`. Until then publish-tap skips Open VSX; the VSIX is still on each release and inside the app. |
+| environment `homebrew-tap` | secret `OVSX_PAT` | an [Open VSX](https://open-vsx.org) access token for the namespace `kairyu`, "publishing only" (Open VSX → Settings → Access Tokens). Replace it with `gh secret set OVSX_PAT --env homebrew-tap` when it expires or is revoked. Without it publish-tap skips Open VSX; the VSIX is still on each release and inside the app. The namespace ownership claim is [EclipseFdn/open-vsx.org#17668](https://github.com/EclipseFdn/open-vsx.org/issues/17668). |
 
 ### Sparkle key
 
